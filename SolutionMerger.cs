@@ -1,401 +1,863 @@
-using System.Reflection;
-using Microsoft.Build.Construction;
+using System.Globalization;
+using Microsoft.VisualStudio.SolutionPersistence.Model;
+using Microsoft.VisualStudio.SolutionPersistence.Serializer;
 
-namespace DotNetSolutionsMerger
+namespace DotNetSolutionsMerger;
+
+public enum MissingProjectPolicy
 {
-    public class SolutionMerger
+    SkipWithWarning,
+    Error
+}
+
+public enum DuplicateProjectPolicy
+{
+    MergeMetadata,
+    Skip,
+    Error
+}
+
+public sealed record SolutionMergeOptions
+{
+    public bool IncludeStandaloneProjectsWhenExpandingDirectories { get; init; } = true;
+    public bool GroupProjectsBySourceSolution { get; init; } = true;
+    public bool PreserveInputSolutionFolders { get; init; } = true;
+    public bool GroupStandaloneProjectsByDirectory { get; init; } = true;
+    public bool DistillProjectConfigurations { get; init; } = true;
+    public bool ValidateRoundTrip { get; init; } = true;
+    public MissingProjectPolicy MissingProjectPolicy { get; init; } = MissingProjectPolicy.SkipWithWarning;
+    public DuplicateProjectPolicy DuplicateProjectPolicy { get; init; } = DuplicateProjectPolicy.MergeMetadata;
+    public IEqualityComparer<string> PathComparer { get; init; } = StringComparer.OrdinalIgnoreCase;
+    public IReadOnlySet<string> ExcludedDirectoryNames { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
-        private readonly List<string> _solutionPaths;
-        private readonly string _outputPath;
-        private readonly List<ProjectInSolution> _mergedProjects;
-        private readonly HashSet<string> _solutionConfigurations;
-        private readonly Dictionary<string, Dictionary<string, ProjectConfigurationInSolution>> _projectConfigurations;
-        private readonly Dictionary<string, ProjectInSolution> _solutionFolders;
-        private readonly Dictionary<string, List<string>> _nestedProjects;
-        private readonly HashSet<string> _usedProjectGuids;
+        ".git", ".hg", ".svn", ".vs", ".idea", ".vscode", "bin", "obj", "node_modules", "packages"
+    };
+    public Action<string>? Log { get; init; }
+}
 
-        private const string VbProjectGuid = "{F184B08F-C81C-45F6-A57F-5ABD9991F28F}";
-        private const string CsProjectGuid = "{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}";
-        private const string CpsProjectGuid = "{13B669BE-BB05-4DDF-9536-439F39A36129}";
-        private const string CpsCsProjectGuid = "{9A19103F-16F7-4668-BE54-9A1E7A4F7556}";
-        private const string CpsVbProjectGuid = "{778DAE3C-4631-46EA-AA77-85C1314464D9}";
-        private const string CpsFsProjectGuid = "{6EC3EE1D-3C4E-46DD-8F32-0CC8E7565705}";
-        private const string VjProjectGuid = "{E6FDF86B-F3D1-11D4-8576-0002A516ECE8}";
-        private const string VcProjectGuid = "{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}";
-        private const string FsProjectGuid = "{F2A71F9B-5D33-465A-A702-920D77279786}";
-        private const string DbProjectGuid = "{C8D11400-126E-41CD-887F-60BD40844F9E}";
-        private const string WdProjectGuid = "{2CFEAB61-6A3B-4EB8-B523-560B4BEEF521}";
-        private const string SynProjectGuid = "{BBD0F5D1-1CC4-42FD-BA4C-A96779C64378}";
-        private const string WebProjectGuid = "{E24C65DC-7377-472B-9ABA-BC803B73C61A}";
-        private const string SolutionFolderGuid = "{2150E333-8FDC-42A3-9474-1A3956D46DE8}";
-        private const string SharedProjectGuid = "{D954291E-2A0B-460D-934E-DC6B0785DB48}";
+public sealed record SolutionMergeResult(
+    string OutputPath,
+    int SourceSolutionCount,
+    int AddedProjectCount,
+    int DuplicateProjectCount,
+    IReadOnlyList<string> AddedProjects,
+    IReadOnlyList<string> SkippedProjects,
+    IReadOnlyList<string> Warnings);
 
-        private static readonly Dictionary<SolutionProjectType, string> ProjectTypeGuids =
-            new Dictionary<SolutionProjectType, string>
+public sealed class SolutionMerger
+{
+    private static readonly HashSet<string> SolutionExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".sln", ".slnx"
+    };
+
+    private static readonly HashSet<string> ProjectExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".csproj", ".vbproj", ".fsproj", ".vcxproj", ".shproj", ".sqlproj", ".dbproj", ".wixproj", ".wapproj", ".esproj", ".njsproj", ".proj"
+    };
+
+    private readonly IReadOnlyList<string> _inputs;
+    private readonly string _outputPath;
+    private readonly SolutionMergeOptions _options;
+
+    public SolutionMerger(IEnumerable<string> inputs, string outputPath, SolutionMergeOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(inputs);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+
+        _inputs = inputs.Where(static p => !string.IsNullOrWhiteSpace(p)).ToArray();
+        if (_inputs.Count == 0)
+        {
+            throw new ArgumentException("At least one input solution, project, or directory is required.", nameof(inputs));
+        }
+
+        _outputPath = outputPath;
+        _options = options ?? new SolutionMergeOptions();
+    }
+
+    public static Task<SolutionMergeResult> MergeDirectoryAsync(
+        string inputDirectory,
+        string outputSolutionPath,
+        SolutionMergeOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(inputDirectory);
+        return new SolutionMerger(new[] { inputDirectory }, outputSolutionPath, options).MergeAsync(cancellationToken);
+    }
+
+    public static Task<SolutionMergeResult> MergeAsync(
+        IEnumerable<string> inputs,
+        string outputSolutionPath,
+        SolutionMergeOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        return new SolutionMerger(inputs, outputSolutionPath, options).MergeAsync(cancellationToken);
+    }
+
+    public async Task<SolutionMergeResult> MergeAsync(CancellationToken cancellationToken = default)
+    {
+        string outputFullPath = NormalizeAbsolutePath(EnsureSupportedOutputExtension(_outputPath));
+        string outputDirectory = Path.GetDirectoryName(outputFullPath)
+            ?? throw new InvalidOperationException($"Unable to determine the output directory for '{outputFullPath}'.");
+
+        Directory.CreateDirectory(outputDirectory);
+
+        List<string> warnings = [];
+        List<string> addedProjects = [];
+        List<string> skippedProjects = [];
+        List<SourceSolution> sourceSolutions = [];
+        List<StandaloneProjectSource> standaloneProjects = [];
+
+        foreach (DiscoveredInput input in DiscoverInputs(outputFullPath))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string extension = Path.GetExtension(input.FilePath);
+            if (SolutionExtensions.Contains(extension))
             {
-                { SolutionProjectType.SolutionFolder, SolutionFolderGuid },
-                { SolutionProjectType.KnownToBeMSBuildFormat, CsProjectGuid },
-                { SolutionProjectType.WebProject, WebProjectGuid },
-                { SolutionProjectType.SharedProject, SharedProjectGuid }
-            };
-
-
-        /// <summary>
-        ///  Merges multiple solutions into a single solution file.
-        /// </summary>
-        /// <param name="inputDirectory"> The directory containing the solutions to merge. </param>
-        /// <param name="outputSolutionPath"> The path to the merged solution file. </param>
-        public static void MergeSolutions(string inputDirectory, string outputSolutionPath)
-        {
-            if (inputDirectory == null) throw new ArgumentNullException(nameof(inputDirectory));
-            if (outputSolutionPath == null) throw new ArgumentNullException(nameof(outputSolutionPath));
-            IEnumerable<string> solutionPaths = Directory.GetFiles(inputDirectory, "*.sln", SearchOption.AllDirectories);
-            SolutionMerger merger = new SolutionMerger(solutionPaths, outputSolutionPath);
-            merger.MergeSolutions();
-        }
-
-        public static void MergeSolutions(string[] solutionPaths, string outputSolutionPath)
-        {
-            if (solutionPaths == null) throw new ArgumentNullException(nameof(solutionPaths));
-            if (outputSolutionPath == null) throw new ArgumentNullException(nameof(outputSolutionPath));
-            SolutionMerger merger = new SolutionMerger(solutionPaths, outputSolutionPath);
-            merger.MergeSolutions();
-        }
-
-        public SolutionMerger(IEnumerable<string> solutionPaths, string outputPath)
-        {
-            ArgumentNullException.ThrowIfNull(solutionPaths);
-            _outputPath = outputPath ?? throw new ArgumentNullException(nameof(outputPath));
-            _solutionPaths = new List<string>(solutionPaths);
-            _mergedProjects = new List<ProjectInSolution>();
-            _solutionConfigurations = new HashSet<string>();
-            _projectConfigurations = new Dictionary<string, Dictionary<string, ProjectConfigurationInSolution>>(StringComparer.OrdinalIgnoreCase);
-            _solutionFolders = new Dictionary<string, ProjectInSolution>();
-            _nestedProjects = new Dictionary<string, List<string>>();
-            _usedProjectGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        }
-
-        private void Log(string message)
-        {
-            Console.WriteLine($"[SolutionMerger] {message}");
-        }
-
-        public void MergeSolutions()
-        {
-            Log("Starting to merge solutions.");
-            foreach (string solutionPath in _solutionPaths)
+                sourceSolutions.Add(await LoadSolutionAsync(input.FilePath, cancellationToken).ConfigureAwait(false));
+            }
+            else if (ProjectExtensions.Contains(extension))
             {
-                MergeSolution(solutionPath);
+                standaloneProjects.Add(new StandaloneProjectSource(input.FilePath, input.ScanRoot));
+            }
+            else
+            {
+                warnings.Add($"Unsupported input ignored: {input.FilePath}");
+            }
+        }
+
+        if (sourceSolutions.Count == 0 && standaloneProjects.Count == 0)
+        {
+            throw new InvalidOperationException("No .sln, .slnx, or supported project files were found.");
+        }
+
+        SolutionModel merged = new()
+        {
+            Description = "Merged solution generated by DotNetSolutionsMerger."
+        };
+
+        MergeProjectTypes(merged, sourceSolutions);
+        MergeSolutionBuildDimensions(merged, sourceSolutions);
+
+        Dictionary<string, SolutionProjectModel> projectsByAbsolutePath = new(_options.PathComparer);
+        Dictionary<SolutionProjectModel, SolutionProjectModel> sourceToTargetProject = [];
+        HashSet<string> usedTopLevelFolders = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (SourceSolution source in sourceSolutions)
+        {
+            string sourceDirectory = Path.GetDirectoryName(source.FilePath)
+                ?? throw new InvalidOperationException($"Unable to determine the source directory for '{source.FilePath}'.");
+
+            string? sourceRootFolder = null;
+            if (_options.GroupProjectsBySourceSolution)
+            {
+                string baseFolderName = SafeSolutionFolderSegment(Path.GetFileNameWithoutExtension(source.FilePath));
+                sourceRootFolder = CreateUniqueFolderPath(baseFolderName, usedTopLevelFolders);
             }
 
-            Log("Writing merged solution.");
-            WriteMergedSolution();
-            Log("Finished merging solutions.");
+
+            foreach (SolutionProjectModel sourceProject in source.Model.SolutionProjects)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                SolutionFolderModel? targetFolder = GetTargetFolder(merged, sourceProject.Parent, sourceRootFolder);
+                SolutionProjectModel? targetProject = AddOrMergeProject(
+                    merged,
+                    sourceProject,
+                    sourceDirectory,
+                    outputDirectory,
+                    targetFolder,
+                    projectsByAbsolutePath,
+                    addedProjects,
+                    skippedProjects,
+                    warnings);
+
+                if (targetProject is not null)
+                {
+                    sourceToTargetProject[sourceProject] = targetProject;
+                }
+            }
         }
 
-        private void MergeSolution(string solutionPath)
+        foreach (SourceSolution source in sourceSolutions)
         {
-            Log($"Merging solution: {solutionPath}");
-            SolutionFile solutionFile = SolutionFile.Parse(solutionPath);
-            string solutionDirectory = Path.GetDirectoryName(solutionPath);
-            string solutionName = Path.GetFileNameWithoutExtension(solutionPath);
-
-            // Create a solution folder for this solution
-            ProjectInSolution solutionFolder = CreateSolutionFolder(solutionFile, solutionName);
-            ProjectInSolution sharedFolder = CreateSolutionFolder(solutionFile, "Shared");
-
-            foreach (ProjectInSolution project in solutionFile.ProjectsInOrder)
+            foreach (SolutionProjectModel sourceProject in source.Model.SolutionProjects)
             {
-                if (project.ProjectType == SolutionProjectType.SolutionFolder)
+                if (!sourceToTargetProject.TryGetValue(sourceProject, out SolutionProjectModel? targetProject) ||
+                    sourceProject.Dependencies is null)
                 {
-                    continue; // Ignore solution folders from input solutions
+                    continue;
                 }
 
-                string absolutePath = Path.GetFullPath(Path.Combine(solutionDirectory, project.RelativePath));
-                string relativePath = GetRelativePath(absolutePath);
-
-                if (File.Exists(absolutePath))
+                foreach (SolutionProjectModel sourceDependency in sourceProject.Dependencies)
                 {
-                    // Check if a project with the same relative path already exists
-                    Log($"Adding new project: {relativePath}");
-                    ProjectInSolution existingProject = _mergedProjects.FirstOrDefault(p =>
-                        p.RelativePath.Equals(relativePath, StringComparison.OrdinalIgnoreCase));
-
-                    if (existingProject == null)
+                    if (sourceToTargetProject.TryGetValue(sourceDependency, out SolutionProjectModel? targetDependency) &&
+                        !ReferenceEquals(targetProject, targetDependency))
                     {
-                        // Add new project
-                        SetRelativePath(project, relativePath);
-                        EnsureUniqueProjectGuid(project);
-                        _mergedProjects.Add(project);
-
-                        // Add project to the appropriate solution folder
-                        if (relativePath.Contains("shared", StringComparison.OrdinalIgnoreCase))
-                        {
-                            AddProjectToSolutionFolder(sharedFolder, project);
-                        }
-                        else
-                        {
-                            AddProjectToSolutionFolder(solutionFolder, project);
-                        }
-                    }
-                    else
-                    {
-                        // Update existing project if necessary
-                        Log($"Updating existing project: {relativePath}");
-                        UpdateExistingProject(existingProject, project);
-                    }
-                }
-                else
-                {
-                    Log($"Warning: Project file '{absolutePath}' not found. Skipping this project.");
-                }
-            }
-
-            foreach (SolutionConfigurationInSolution? config in solutionFile.SolutionConfigurations)
-            {
-                _solutionConfigurations.Add(config.FullName);
-            }
-
-            foreach (ProjectInSolution? project in solutionFile.ProjectsInOrder)
-            {
-                if (!_projectConfigurations.TryGetValue(project.ProjectGuid,
-                        out Dictionary<string, ProjectConfigurationInSolution>? configurations))
-                {
-                    configurations = new Dictionary<string, ProjectConfigurationInSolution>();
-                    _projectConfigurations[project.ProjectGuid] = configurations;
-                }
-
-                foreach (KeyValuePair<string, ProjectConfigurationInSolution> config in project.ProjectConfigurations)
-                {
-                    configurations[config.Key] = config.Value;
-                }
-            }
-        }
-
-        private void EnsureUniqueProjectGuid(ProjectInSolution project)
-        {
-            if (_usedProjectGuids.Contains(project.ProjectGuid))
-            {
-                string newGuid = Guid.NewGuid().ToString("B").ToUpper();
-                SetProjectGuid(project, newGuid);
-            }
-
-            _usedProjectGuids.Add(project.ProjectGuid);
-        }
-
-        private void SetProjectGuid(ProjectInSolution project, string newGuid)
-        {
-            PropertyInfo? projectGuidProperty =
-                typeof(ProjectInSolution).GetProperty("ProjectGuid", BindingFlags.Public | BindingFlags.Instance);
-            projectGuidProperty?.SetValue(project, newGuid);
-        }
-
-        private void UpdateExistingProject(ProjectInSolution existingProject, ProjectInSolution newProject)
-        {
-            // Update project configurations
-            if (_projectConfigurations.TryGetValue(newProject.ProjectGuid,
-                    out Dictionary<string, ProjectConfigurationInSolution>? newConfigurations))
-            {
-                if (!_projectConfigurations.TryGetValue(existingProject.ProjectGuid,
-                        out Dictionary<string, ProjectConfigurationInSolution>? existingConfigurations))
-                {
-                    existingConfigurations = new Dictionary<string, ProjectConfigurationInSolution>();
-                    _projectConfigurations[existingProject.ProjectGuid] = existingConfigurations;
-                }
-
-                foreach (KeyValuePair<string, ProjectConfigurationInSolution> config in newConfigurations)
-                {
-                    if (!existingConfigurations.ContainsKey(config.Key))
-                    {
-                        existingConfigurations[config.Key] = config.Value;
+                        targetProject.AddDependency(targetDependency);
                     }
                 }
             }
-
-            // Update nested projects
-            foreach (string folderGuid in _nestedProjects.Keys.ToList())
-            {
-                if (_nestedProjects[folderGuid].Contains(newProject.ProjectGuid))
-                {
-                    if (!_nestedProjects[folderGuid].Contains(existingProject.ProjectGuid))
-                    {
-                        _nestedProjects[folderGuid].Add(existingProject.ProjectGuid);
-                    }
-
-                    _nestedProjects[folderGuid].Remove(newProject.ProjectGuid);
-                }
-            }
         }
 
-        /// <summary>
-        /// Important:
-        /// By design, this method uses reflection to create a new instance of ProjectInSolution and add it to the list of merged projects.
-        /// </summary>
-        private ProjectInSolution CreateSolutionFolder(SolutionFile parentSolutionFile, string folderName)
+        foreach (StandaloneProjectSource standalone in standaloneProjects)
         {
-            if (_solutionFolders.TryGetValue(folderName, out ProjectInSolution? existingFolder))
-            {
-                return existingFolder;
-            }
+            cancellationToken.ThrowIfCancellationRequested();
 
-            // Constructor of ProjectInSolution and its properties are internal, so we need to use reflection to create a new instance
-            ConstructorInfo? constructorInfo = typeof(ProjectInSolution).GetConstructor(
-                BindingFlags.NonPublic | BindingFlags.Instance,
-                null,
-                new[] { typeof(SolutionFile) },
-                null);
-
-            if (constructorInfo is null)
-            {
-                Log("Failed to find constructor for ProjectInSolution.");
-                throw new InvalidOperationException(
-                    "Failed to find constructor for ProjectInSolution. Ensure that MSBuild version is 17.10.4.");
-            }
-
-            ProjectInSolution folder = (ProjectInSolution)constructorInfo.Invoke(new object[] { parentSolutionFile });
-
-            PropertyInfo? projectNameProperty =
-                typeof(ProjectInSolution).GetProperty("ProjectName", BindingFlags.Public | BindingFlags.Instance);
-            PropertyInfo? projectGuidProperty =
-                typeof(ProjectInSolution).GetProperty("ProjectGuid", BindingFlags.Public | BindingFlags.Instance);
-            PropertyInfo? relativePathProperty =
-                typeof(ProjectInSolution).GetProperty("RelativePath", BindingFlags.Public | BindingFlags.Instance);
-            PropertyInfo? projectTypeProperty =
-                typeof(ProjectInSolution).GetProperty("ProjectType", BindingFlags.Public | BindingFlags.Instance);
-
-            projectNameProperty!.SetValue(folder, folderName);
-            projectGuidProperty!.SetValue(folder, Guid.NewGuid().ToString("B").ToUpper());
-            relativePathProperty!.SetValue(folder, folderName);
-            projectTypeProperty!.SetValue(folder, SolutionProjectType.SolutionFolder);
-
-            _solutionFolders[folderName] = folder;
-            _mergedProjects.Add(folder);
-            return folder;
+            AddOrMergeStandaloneProject(
+                merged,
+                standalone,
+                outputDirectory,
+                projectsByAbsolutePath,
+                addedProjects,
+                skippedProjects,
+                warnings);
         }
 
-        private void AddProjectToSolutionFolder(ProjectInSolution folder, ProjectInSolution project)
+        if (_options.DistillProjectConfigurations)
         {
-            if (!_nestedProjects.TryGetValue(folder.ProjectGuid, out List<string>? nestedProjects))
-            {
-                nestedProjects = new List<string>();
-                _nestedProjects[folder.ProjectGuid] = nestedProjects;
-            }
-
-            nestedProjects.Add(project.ProjectGuid);
+            merged.DistillProjectConfigurations();
         }
 
-        private void WriteMergedSolution()
+        await SaveAtomicallyAsync(merged, outputFullPath, warnings, cancellationToken).ConfigureAwait(false);
+
+        int duplicateCount = skippedProjects.Count(static item => item.Contains("duplicate", StringComparison.OrdinalIgnoreCase));
+        return new SolutionMergeResult(
+            outputFullPath,
+            sourceSolutions.Count,
+            addedProjects.Count,
+            duplicateCount,
+            addedProjects.AsReadOnly(),
+            skippedProjects.AsReadOnly(),
+            warnings.AsReadOnly());
+    }
+
+    private async Task<SourceSolution> LoadSolutionAsync(string solutionPath, CancellationToken cancellationToken)
+    {
+        _options.Log?.Invoke($"Reading solution: {solutionPath}");
+
+        var serializer = SolutionSerializers.GetSerializerByMoniker(solutionPath)
+            ?? throw new NotSupportedException($"Unsupported solution file extension: '{solutionPath}'.");
+
+        try
         {
-            using StreamWriter writer = new StreamWriter(_outputPath);
-            writer.WriteLine("Microsoft Visual Studio Solution File, Format Version 12.00");
-            writer.WriteLine("# Visual Studio Version 17");
-            writer.WriteLine("VisualStudioVersion = 17.0.31903.59");
-            writer.WriteLine("MinimumVisualStudioVersion = 10.0.40219.1");
-
-            foreach (ProjectInSolution project in _mergedProjects)
-            {
-                string projectTypeGuid = GetProjectTypeGuid(project);
-                writer.WriteLine(
-                    $"Project(\"{projectTypeGuid}\") = \"{project.ProjectName}\", \"{project.RelativePath}\", \"{project.ProjectGuid}\"");
-                writer.WriteLine("EndProject");
-            }
-
-            writer.WriteLine("Global");
-
-            writer.WriteLine("\tGlobalSection(SolutionConfigurationPlatforms) = preSolution");
-            foreach (string config in _solutionConfigurations)
-            {
-                writer.WriteLine($"\t\t{config} = {config}");
-            }
-
-            writer.WriteLine("\tEndGlobalSection");
-
-            writer.WriteLine("\tGlobalSection(ProjectConfigurationPlatforms) = postSolution");
-            foreach (ProjectInSolution project in _mergedProjects.Where(p =>
-                         p.ProjectType != SolutionProjectType.SolutionFolder))
-            {
-                if (_projectConfigurations.TryGetValue(project.ProjectGuid,
-                        out Dictionary<string, ProjectConfigurationInSolution>? configurations))
-                {
-                    foreach (KeyValuePair<string, ProjectConfigurationInSolution> config in configurations)
-                    {
-                        writer.WriteLine(
-                            $"\t\t{project.ProjectGuid}.{config.Key}.ActiveCfg = {config.Value.FullName}");
-                        writer.WriteLine(
-                            $"\t\t{project.ProjectGuid}.{config.Key}.Build.0 = {config.Value.FullName}");
-                    }
-                }
-            }
-
-            writer.WriteLine("\tEndGlobalSection");
-
-            writer.WriteLine("\tGlobalSection(SolutionProperties) = preSolution");
-            writer.WriteLine("\t\tHideSolutionNode = FALSE");
-            writer.WriteLine("\tEndGlobalSection");
-
-            writer.WriteLine("\tGlobalSection(NestedProjects) = preSolution");
-            foreach (KeyValuePair<string, List<string>> folder in _nestedProjects)
-            {
-                foreach (string projectGuid in folder.Value)
-                {
-                    writer.WriteLine($"\t\t{projectGuid} = {folder.Key}");
-                }
-            }
-
-            writer.WriteLine("\tEndGlobalSection");
-
-            writer.WriteLine("EndGlobal");
+            SolutionModel model = await serializer.OpenAsync(solutionPath, cancellationToken).ConfigureAwait(false);
+            return new SourceSolution(solutionPath, model);
         }
-
-        private string GetProjectTypeGuid(ProjectInSolution project)
+        catch (SolutionException ex)
         {
-            if (ProjectTypeGuids.TryGetValue(project.ProjectType, out string? guid))
-            {
-                return guid;
-            }
-
-            // If not found in the dictionary, try to determine based on file extension
-            string extension = Path.GetExtension(project.RelativePath).ToLowerInvariant();
-            switch (extension)
-            {
-                case ".csproj":
-                    return project.RelativePath.Contains("Microsoft.NET.Sdk") ? CpsCsProjectGuid : CsProjectGuid;
-                case ".vbproj":
-                    return project.RelativePath.Contains("Microsoft.NET.Sdk") ? CpsVbProjectGuid : VbProjectGuid;
-                case ".fsproj":
-                    return project.RelativePath.Contains("Microsoft.NET.Sdk") ? CpsFsProjectGuid : FsProjectGuid;
-                case ".vcxproj":
-                    return VcProjectGuid;
-                case ".dbproj":
-                    return DbProjectGuid;
-                case ".wdproj":
-                    return WdProjectGuid;
-                case ".synproj":
-                    return SynProjectGuid;
-                default:
-                    throw new InvalidOperationException($"Unknown project type for project '{project.RelativePath}'.");
-            }
-        }
-
-        private string GetRelativePath(string absolutePath)
-        {
-            string? outputDirectory = Path.GetDirectoryName(_outputPath);
-            string relativePath = Path.GetRelativePath(outputDirectory, absolutePath);
-            return relativePath.Replace(Path.DirectorySeparatorChar, '/');
-        }
-
-        private void SetRelativePath(ProjectInSolution project, string relativePath)
-        {
-            PropertyInfo? propertyInfo =
-                typeof(ProjectInSolution).GetProperty(nameof(ProjectInSolution.RelativePath), BindingFlags.Public | BindingFlags.Instance);
-
-            if (propertyInfo is null)
-            {
-                Log("Failed to find property 'RelativePath' in ProjectInSolution.");
-                throw new InvalidOperationException("Failed to find property 'RelativePath' in ProjectInSolution.");
-            }
-
-            propertyInfo.SetValue(project, relativePath);
+            throw new InvalidOperationException($"Failed to parse solution '{solutionPath}': {ex.Message}", ex);
         }
     }
+
+    private IEnumerable<DiscoveredInput> DiscoverInputs(string outputFullPath)
+    {
+        HashSet<string> yielded = new(_options.PathComparer);
+
+        foreach (string rawInput in _inputs)
+        {
+            string inputPath = NormalizeAbsolutePath(rawInput);
+
+            if (Directory.Exists(inputPath))
+            {
+                foreach (DiscoveredInput candidate in EnumerateCandidateFiles(inputPath, outputFullPath))
+                {
+                    if (yielded.Add(candidate.FilePath))
+                    {
+                        yield return candidate;
+                    }
+                }
+            }
+            else if (File.Exists(inputPath))
+            {
+                if (!AreSamePath(inputPath, outputFullPath) && yielded.Add(inputPath))
+                {
+                    yield return new DiscoveredInput(inputPath, ScanRoot: null);
+                }
+            }
+            else
+            {
+                throw new FileNotFoundException($"Input path does not exist: {rawInput}", rawInput);
+            }
+        }
+    }
+
+    private IEnumerable<DiscoveredInput> EnumerateCandidateFiles(string rootDirectory, string outputFullPath)
+    {
+        List<DiscoveredInput> solutionFiles = [];
+        List<DiscoveredInput> projectFiles = [];
+        Stack<string> pendingDirectories = new();
+        pendingDirectories.Push(rootDirectory);
+
+        while (pendingDirectories.Count > 0)
+        {
+            string currentDirectory = pendingDirectories.Pop();
+
+            foreach (string childDirectory in Directory.EnumerateDirectories(currentDirectory).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!IsExcludedDirectory(childDirectory))
+                {
+                    pendingDirectories.Push(childDirectory);
+                }
+            }
+
+            foreach (string file in Directory.EnumerateFiles(currentDirectory).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase))
+            {
+                string fullPath = NormalizeAbsolutePath(file);
+                if (AreSamePath(fullPath, outputFullPath))
+                {
+                    continue;
+                }
+
+                string extension = Path.GetExtension(fullPath);
+                if (SolutionExtensions.Contains(extension))
+                {
+                    solutionFiles.Add(new DiscoveredInput(fullPath, rootDirectory));
+                }
+                else if (_options.IncludeStandaloneProjectsWhenExpandingDirectories && ProjectExtensions.Contains(extension))
+                {
+                    projectFiles.Add(new DiscoveredInput(fullPath, rootDirectory));
+                }
+            }
+        }
+
+        return solutionFiles
+            .OrderBy(static x => x.FilePath, StringComparer.OrdinalIgnoreCase)
+            .Concat(projectFiles.OrderBy(static x => x.FilePath, StringComparer.OrdinalIgnoreCase));
+    }
+
+    private bool IsExcludedDirectory(string directory)
+    {
+        string name = Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        return _options.ExcludedDirectoryNames.Contains(name);
+    }
+
+    private void MergeProjectTypes(SolutionModel target, IReadOnlyList<SourceSolution> sources)
+    {
+        List<ProjectType> mergedProjectTypes = [];
+        HashSet<string> seenSignatures = new(StringComparer.Ordinal);
+        Dictionary<string, string> occupiedKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (SourceSolution source in sources)
+        {
+            foreach (ProjectType projectType in source.Model.ProjectTypes)
+            {
+                string signature = ProjectTypeSignature(projectType);
+                foreach (string key in ProjectTypeKeys(projectType))
+                {
+                    if (occupiedKeys.TryGetValue(key, out string? existingSignature) &&
+                        !StringComparer.Ordinal.Equals(existingSignature, signature))
+                    {
+                        throw new InvalidOperationException(
+                            $"Conflicting project type definitions while merging '{source.FilePath}'. Conflict key: {key}.");
+                    }
+                }
+
+                if (seenSignatures.Add(signature))
+                {
+                    mergedProjectTypes.Add(projectType);
+                    foreach (string key in ProjectTypeKeys(projectType))
+                    {
+                        occupiedKeys[key] = signature;
+                    }
+                }
+            }
+        }
+
+        target.ProjectTypes = mergedProjectTypes;
+    }
+
+    private static IEnumerable<string> ProjectTypeKeys(ProjectType projectType)
+    {
+        if (!string.IsNullOrWhiteSpace(projectType.Name))
+        {
+            yield return "name:" + projectType.Name;
+        }
+
+        if (!string.IsNullOrWhiteSpace(projectType.Extension))
+        {
+            yield return "extension:" + NormalizeExtension(projectType.Extension);
+        }
+
+        if (projectType.ProjectTypeId != Guid.Empty)
+        {
+            yield return "id:" + projectType.ProjectTypeId.ToString("D", CultureInfo.InvariantCulture);
+        }
+    }
+
+    private static string ProjectTypeSignature(ProjectType projectType)
+    {
+        string rules = string.Join(";", projectType.ConfigurationRules.Select(RuleSignature));
+        return string.Join(
+            "\u001f",
+            projectType.Name ?? string.Empty,
+            NormalizeExtension(projectType.Extension),
+            projectType.ProjectTypeId.ToString("D", CultureInfo.InvariantCulture),
+            projectType.BasedOn ?? string.Empty,
+            rules);
+    }
+
+    private static string RuleSignature(ConfigurationRule rule)
+    {
+        return string.Join(
+            "|",
+            rule.Dimension,
+            rule.SolutionBuildType,
+            rule.SolutionPlatform,
+            rule.ProjectValue);
+    }
+
+    private static string NormalizeExtension(string? extension)
+    {
+        if (string.IsNullOrWhiteSpace(extension))
+        {
+            return string.Empty;
+        }
+
+        return extension.StartsWith('.') ? extension : "." + extension;
+    }
+
+    private static void MergeSolutionBuildDimensions(SolutionModel target, IReadOnlyList<SourceSolution> sources)
+    {
+        foreach (SourceSolution source in sources)
+        {
+            foreach (string buildType in source.Model.BuildTypes)
+            {
+                target.AddBuildType(buildType);
+            }
+
+            foreach (string platform in source.Model.Platforms)
+            {
+                target.AddPlatform(platform);
+            }
+        }
+    }
+
+    private SolutionFolderModel? GetTargetFolder(
+        SolutionModel target,
+        SolutionFolderModel? sourceFolder,
+        string? sourceRootFolderPath)
+    {
+        string? folderPath = sourceRootFolderPath;
+
+        if (_options.PreserveInputSolutionFolders && sourceFolder is not null)
+        {
+            folderPath = CombineSolutionFolderPaths(folderPath, sourceFolder.Path);
+        }
+
+        return string.IsNullOrWhiteSpace(folderPath) ? null : target.AddFolder(folderPath);
+    }
+
+    private SolutionProjectModel? AddOrMergeProject(
+        SolutionModel target,
+        SolutionProjectModel sourceProject,
+        string sourceDirectory,
+        string outputDirectory,
+        SolutionFolderModel? targetFolder,
+        Dictionary<string, SolutionProjectModel> projectsByAbsolutePath,
+        List<string> addedProjects,
+        List<string> skippedProjects,
+        List<string> warnings)
+    {
+        if (IsNonLocalPath(sourceProject.FilePath))
+        {
+            string message = $"Non-local project reference skipped: {sourceProject.FilePath}";
+            warnings.Add(message);
+            skippedProjects.Add(message);
+            return null;
+        }
+
+        string absoluteProjectPath = ResolveProjectPath(sourceDirectory, sourceProject.FilePath);
+        if (!File.Exists(absoluteProjectPath))
+        {
+            return HandleMissingProject(sourceProject.FilePath, absoluteProjectPath, skippedProjects, warnings);
+        }
+
+        string absoluteKey = NormalizeAbsolutePath(absoluteProjectPath);
+        if (projectsByAbsolutePath.TryGetValue(absoluteKey, out SolutionProjectModel? existingProject))
+        {
+            return HandleDuplicateProject(existingProject, sourceProject, absoluteProjectPath, skippedProjects, warnings);
+        }
+
+        string relativeProjectPath = ToSolutionPath(Path.GetRelativePath(outputDirectory, absoluteProjectPath));
+        string? projectTypeName = string.IsNullOrWhiteSpace(sourceProject.Type) ? null : sourceProject.Type;
+
+        try
+        {
+            SolutionProjectModel targetProject = target.AddProject(relativeProjectPath, projectTypeName, targetFolder);
+            CopyProjectMetadata(sourceProject, targetProject);
+
+            projectsByAbsolutePath.Add(absoluteKey, targetProject);
+            addedProjects.Add(relativeProjectPath);
+            _options.Log?.Invoke($"Added project: {relativeProjectPath}");
+            return targetProject;
+        }
+        catch (SolutionException ex)
+        {
+            throw new InvalidOperationException(
+                $"Failed to add project '{sourceProject.FilePath}' from '{sourceDirectory}' to the merged solution. " +
+                $"Resolved path: '{relativeProjectPath}'. Error: {ex.Message}",
+                ex);
+        }
+    }
+
+    private void AddOrMergeStandaloneProject(
+        SolutionModel target,
+        StandaloneProjectSource standalone,
+        string outputDirectory,
+        Dictionary<string, SolutionProjectModel> projectsByAbsolutePath,
+        List<string> addedProjects,
+        List<string> skippedProjects,
+        List<string> warnings)
+    {
+        if (!File.Exists(standalone.FilePath))
+        {
+            _ = HandleMissingProject(standalone.FilePath, standalone.FilePath, skippedProjects, warnings);
+            return;
+        }
+
+        string absoluteKey = NormalizeAbsolutePath(standalone.FilePath);
+        if (projectsByAbsolutePath.ContainsKey(absoluteKey))
+        {
+            string message = $"Skipped duplicate standalone project: {standalone.FilePath}";
+            skippedProjects.Add(message);
+            warnings.Add(message);
+            return;
+        }
+
+        string relativeProjectPath = ToSolutionPath(Path.GetRelativePath(outputDirectory, standalone.FilePath));
+        SolutionFolderModel? targetFolder = null;
+
+        if (_options.GroupStandaloneProjectsByDirectory)
+        {
+            string? folderPath = GetStandaloneProjectFolderPath(standalone);
+            targetFolder = string.IsNullOrWhiteSpace(folderPath) ? null : target.AddFolder(folderPath);
+        }
+
+        try
+        {
+            SolutionProjectModel targetProject = target.AddProject(relativeProjectPath, projectTypeName: null, folder: targetFolder);
+            projectsByAbsolutePath.Add(absoluteKey, targetProject);
+            addedProjects.Add(relativeProjectPath);
+            _options.Log?.Invoke($"Added standalone project: {relativeProjectPath}");
+        }
+        catch (SolutionException ex)
+        {
+            throw new InvalidOperationException(
+                $"Failed to add standalone project '{standalone.FilePath}'. Resolved path: '{relativeProjectPath}'. Error: {ex.Message}",
+                ex);
+        }
+    }
+
+    private SolutionProjectModel? HandleMissingProject(
+        string originalPath,
+        string resolvedPath,
+        List<string> skippedProjects,
+        List<string> warnings)
+    {
+        string message = $"Project file not found; skipped '{originalPath}' resolved as '{resolvedPath}'.";
+        if (_options.MissingProjectPolicy == MissingProjectPolicy.Error)
+        {
+            throw new FileNotFoundException(message, resolvedPath);
+        }
+
+        skippedProjects.Add(message);
+        warnings.Add(message);
+        return null;
+    }
+
+    private SolutionProjectModel HandleDuplicateProject(
+        SolutionProjectModel existingProject,
+        SolutionProjectModel sourceProject,
+        string absoluteProjectPath,
+        List<string> skippedProjects,
+        List<string> warnings)
+    {
+        string message = $"Skipped duplicate project '{absoluteProjectPath}' already present as '{existingProject.FilePath}'.";
+
+        switch (_options.DuplicateProjectPolicy)
+        {
+            case DuplicateProjectPolicy.Error:
+                throw new InvalidOperationException(message);
+
+            case DuplicateProjectPolicy.Skip:
+                skippedProjects.Add(message);
+                warnings.Add(message);
+                return existingProject;
+
+            case DuplicateProjectPolicy.MergeMetadata:
+                MergeProjectMetadata(existingProject, sourceProject);
+                skippedProjects.Add(message + " Metadata merged.");
+                warnings.Add(message + " Metadata merged.");
+                return existingProject;
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(_options.DuplicateProjectPolicy));
+        }
+    }
+
+    private static void CopyProjectMetadata(SolutionProjectModel sourceProject, SolutionProjectModel targetProject)
+    {
+        targetProject.DisplayName = sourceProject.DisplayName;
+
+        if (sourceProject.ProjectConfigurationRules is not null)
+        {
+            targetProject.ProjectConfigurationRules = sourceProject.ProjectConfigurationRules.ToArray();
+        }
+    }
+
+    private static void MergeProjectMetadata(SolutionProjectModel targetProject, SolutionProjectModel sourceProject)
+    {
+        if (sourceProject.ProjectConfigurationRules is null)
+        {
+            return;
+        }
+
+        List<ConfigurationRule> mergedRules = targetProject.ProjectConfigurationRules?.ToList() ?? [];
+        HashSet<string> existing = mergedRules.Select(RuleSignature).ToHashSet(StringComparer.Ordinal);
+
+        foreach (ConfigurationRule rule in sourceProject.ProjectConfigurationRules)
+        {
+            if (existing.Add(RuleSignature(rule)))
+            {
+                mergedRules.Add(rule);
+            }
+        }
+
+        targetProject.ProjectConfigurationRules = mergedRules;
+    }
+
+    private async Task SaveAtomicallyAsync(
+        SolutionModel model,
+        string outputFullPath,
+        List<string> warnings,
+        CancellationToken cancellationToken)
+    {
+        string outputDirectory = Path.GetDirectoryName(outputFullPath)
+            ?? throw new InvalidOperationException($"Unable to determine output directory for '{outputFullPath}'.");
+        string extension = Path.GetExtension(outputFullPath);
+        string tempPath = Path.Combine(
+            outputDirectory,
+            $".{Path.GetFileNameWithoutExtension(outputFullPath)}.{Guid.NewGuid():N}.tmp{extension}");
+
+        var serializer = SolutionSerializers.GetSerializerByMoniker(tempPath)
+            ?? throw new NotSupportedException($"Unsupported output solution extension: '{extension}'.");
+
+        try
+        {
+            _options.Log?.Invoke($"Writing merged solution: {outputFullPath}");
+            await serializer.SaveAsync(tempPath, model, cancellationToken).ConfigureAwait(false);
+
+            if (_options.ValidateRoundTrip)
+            {
+                SolutionModel roundTrip = await serializer.OpenAsync(tempPath, cancellationToken).ConfigureAwait(false);
+                if (roundTrip.SolutionProjects.Count != model.SolutionProjects.Count)
+                {
+                    throw new InvalidOperationException(
+                        $"Round-trip validation failed. Expected {model.SolutionProjects.Count} projects; " +
+                        $"the saved solution contained {roundTrip.SolutionProjects.Count} projects.");
+                }
+            }
+
+            File.Move(tempPath, outputFullPath, overwrite: true);
+        }
+        catch (SolutionException ex)
+        {
+            throw new InvalidOperationException($"Failed to write solution '{outputFullPath}': {ex.Message}", ex);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch (IOException ex)
+            {
+                warnings.Add($"Temporary file cleanup failed for '{tempPath}': {ex.Message}");
+            }
+        }
+    }
+
+    private string? GetStandaloneProjectFolderPath(StandaloneProjectSource standalone)
+    {
+        List<string> segments = ["Standalone Projects"];
+        string projectDirectory = Path.GetDirectoryName(standalone.FilePath) ?? string.Empty;
+
+        if (!string.IsNullOrWhiteSpace(standalone.ScanRoot))
+        {
+            string relativeDirectory = Path.GetRelativePath(standalone.ScanRoot, projectDirectory);
+            if (relativeDirectory != ".")
+            {
+                segments.AddRange(SplitPathSegments(relativeDirectory).Select(SafeSolutionFolderSegment));
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(projectDirectory))
+        {
+            segments.Add(SafeSolutionFolderSegment(Path.GetFileName(projectDirectory)));
+        }
+
+        return ToSolutionFolderPath(segments);
+    }
+
+    private static string ResolveProjectPath(string baseDirectory, string projectPath)
+    {
+        string localPath = ToLocalPath(projectPath);
+        return NormalizeAbsolutePath(Path.IsPathRooted(localPath) ? localPath : Path.Combine(baseDirectory, localPath));
+    }
+
+    private static bool IsNonLocalPath(string value)
+    {
+        return Uri.TryCreate(value, UriKind.Absolute, out Uri? uri) && !uri.IsFile;
+    }
+
+    private static string ToLocalPath(string path)
+    {
+        return path.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+    }
+
+    private static string ToSolutionPath(string path)
+    {
+        return path.Replace('\\', '/').Replace(Path.DirectorySeparatorChar, '/');
+    }
+
+    private static string NormalizeAbsolutePath(string path)
+    {
+        return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    private bool AreSamePath(string left, string right)
+    {
+        return _options.PathComparer.Equals(NormalizeAbsolutePath(left), NormalizeAbsolutePath(right));
+    }
+
+    private static string EnsureSupportedOutputExtension(string outputPath)
+    {
+        string extension = Path.GetExtension(outputPath);
+        if (string.IsNullOrWhiteSpace(extension))
+        {
+            return outputPath + ".slnx";
+        }
+
+        if (!SolutionExtensions.Contains(extension))
+        {
+            throw new ArgumentException("The output solution path must end with .slnx or .sln.", nameof(outputPath));
+        }
+
+        return outputPath;
+    }
+
+    private static string CreateUniqueFolderPath(string requestedName, HashSet<string> usedTopLevelFolders)
+    {
+        string baseName = SafeSolutionFolderSegment(requestedName);
+        string candidate = baseName;
+        int suffix = 2;
+
+        while (!usedTopLevelFolders.Add(candidate))
+        {
+            candidate = $"{baseName} ({suffix++})";
+        }
+
+        return ToSolutionFolderPath(new[] { candidate });
+    }
+
+    private static string CombineSolutionFolderPaths(params string?[] folderPaths)
+    {
+        List<string> segments = [];
+        foreach (string? folderPath in folderPaths)
+        {
+            if (string.IsNullOrWhiteSpace(folderPath))
+            {
+                continue;
+            }
+
+            segments.AddRange(folderPath.Split('/', StringSplitOptions.RemoveEmptyEntries).Select(SafeSolutionFolderSegment));
+        }
+
+        return ToSolutionFolderPath(segments);
+    }
+
+    private static string ToSolutionFolderPath(IEnumerable<string> segments)
+    {
+        string[] safeSegments = segments
+            .Where(static segment => !string.IsNullOrWhiteSpace(segment))
+            .Select(SafeSolutionFolderSegment)
+            .ToArray();
+
+        if (safeSegments.Length == 0)
+        {
+            throw new ArgumentException("At least one solution-folder segment is required.", nameof(segments));
+        }
+
+        return "/" + string.Join('/', safeSegments) + "/";
+    }
+
+    private static IEnumerable<string> SplitPathSegments(string path)
+    {
+        return path.Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, '/', '\\'],
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    private static string SafeSolutionFolderSegment(string value)
+    {
+        string segment = string.IsNullOrWhiteSpace(value) ? "Folder" : value.Trim();
+        Span<char> buffer = segment.Length <= 512 ? stackalloc char[segment.Length] : new char[segment.Length];
+        int length = 0;
+
+        foreach (char c in segment)
+        {
+            buffer[length++] = IsInvalidSolutionFolderChar(c) ? '_' : c;
+        }
+
+        string safe = new string(buffer[..length]).Trim();
+        safe = string.IsNullOrWhiteSpace(safe) ? "Folder" : safe;
+
+        if (safe is "." or "..")
+        {
+            safe = "Folder";
+        }
+
+        if (IsDosDeviceName(safe))
+        {
+            safe += "_";
+        }
+
+        return safe.Length <= 260 ? safe : safe[..260];
+    }
+
+    private static bool IsInvalidSolutionFolderChar(char c)
+    {
+        return char.IsControl(c) || c is '?' or ':' or '\\' or '/' or '*' or '"' or '<' or '>' or '|';
+    }
+
+    private static bool IsDosDeviceName(string value)
+    {
+        string name = Path.GetFileNameWithoutExtension(value) ?? value;
+        if (name.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("CLOCK$", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (name.Length == 4 &&
+            (name.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+             name.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) &&
+            char.IsDigit(name[3]))
+        {
+            return name[3] != '0';
+        }
+
+        return false;
+    }
+
+    private sealed record DiscoveredInput(string FilePath, string? ScanRoot);
+    private sealed record SourceSolution(string FilePath, SolutionModel Model);
+    private sealed record StandaloneProjectSource(string FilePath, string? ScanRoot);
 }
